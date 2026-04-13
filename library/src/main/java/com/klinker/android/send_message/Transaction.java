@@ -122,7 +122,7 @@ public class Transaction {
      * @param sentMessageParcelable is the piece of data that will be retrieved when BroadcastReceiver is called for sent message
      * @param deliveredParcelable is the piece of data that will be retrieved when BroadcastReceiver is called for delivered message
      */
-    public void sendNewMessage(Message message, long threadId,
+    public Uri sendNewMessage(Message message, long threadId,
                                Parcelable sentMessageParcelable, Parcelable deliveredParcelable) {
         this.saveMessage = message.getSave();
 
@@ -142,21 +142,24 @@ public class Transaction {
             RateController.init(context);
             DownloadManager.init(context);
 
+            Uri mmsUri = null;
             if (!settings.getGroup()) {
                 // send individual MMS to each person in the group of addresses
                 for (String address : message.getAddresses()) {
-                    sendMmsMessage(message.getText(), message.getFromAddress(), new String[] { address },
+                    mmsUri = sendMmsMessage(message.getText(), message.getFromAddress(), new String[] { address },
                             message.getImages(), message.getImageNames(), message.getParts(), message.getSubject(),
-                            message.getSave(), message.getMessageUri());
+                            message.getSave(), message.getMessageUri(), threadId);
                 }
             } else {
-                sendMmsMessage(message.getText(), message.getFromAddress(), message.getAddresses(),
+                mmsUri = sendMmsMessage(message.getText(), message.getFromAddress(), message.getAddresses(),
                         message.getImages(), message.getImageNames(), message.getParts(), message.getSubject(),
-                        message.getSave(), message.getMessageUri());
+                        message.getSave(), message.getMessageUri(), threadId);
             }
+            return mmsUri;
         } else {
             sendSmsMessage(message.getText(), message.getAddresses(), threadId, message.getDelay(),
                     sentMessageParcelable, deliveredParcelable);
+            return null;
         }
 
     }
@@ -167,9 +170,10 @@ public class Transaction {
      *
      * @param message  is the message that you want to send
      * @param threadId is the thread id of who to send the message to (can also be set to Transaction.NO_THREAD_ID)
+     * @return The MMS message URI if MMS was sent, null for SMS
      */
-    public void sendNewMessage(Message message, long threadId) {
-        this.sendNewMessage(message, threadId, new Bundle(), new Bundle());
+    public Uri sendNewMessage(Message message, long threadId) {
+        return this.sendNewMessage(message, threadId, new Bundle(), new Bundle());
     }
 
     /**
@@ -266,8 +270,13 @@ public class Transaction {
 
                 sentIntent.putExtra("message_uri", messageUri == null ? "" : messageUri.toString());
                 sentIntent.putExtra(SENT_SMS_BUNDLE, sentMessageParcelable);
+                int sentFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    // Android 12 (API level 31) introduced a security requirement that all PendingIntents must explicitly declare whether they are mutable or immutable.
+                    sentFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
                 PendingIntent sentPI = PendingIntent.getBroadcast(
-                        context, messageId, sentIntent, PendingIntent.FLAG_UPDATE_CURRENT);
+                        context, messageId, sentIntent, sentFlags);
 
                 Intent deliveredIntent;
                 if (explicitDeliveredSmsReceiver == null) {
@@ -279,8 +288,13 @@ public class Transaction {
 
                 deliveredIntent.putExtra("message_uri", messageUri == null ? "" : messageUri.toString());
                 deliveredIntent.putExtra(DELIVERED_SMS_BUNDLE, deliveredParcelable);
+                int deliveredFlags = PendingIntent.FLAG_UPDATE_CURRENT;
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                    // Android 12 (API level 31) introduced a security requirement that all PendingIntents must explicitly declare whether they are mutable or immutable.
+                    deliveredFlags |= PendingIntent.FLAG_IMMUTABLE;
+                }
                 PendingIntent deliveredPI = PendingIntent.getBroadcast(
-                        context, messageId, deliveredIntent, PendingIntent.FLAG_UPDATE_CURRENT);
+                        context, messageId, deliveredIntent, deliveredFlags);
 
                 ArrayList<PendingIntent> sPI = new ArrayList<PendingIntent>();
                 ArrayList<PendingIntent> dPI = new ArrayList<PendingIntent>();
@@ -403,8 +417,8 @@ public class Transaction {
         }
     }
 
-    private void sendMmsMessage(String text, String fromAddress, String[] addresses, Bitmap[] image,
-                                String[] imageNames, List<Message.Part> parts, String subject, boolean save, Uri messageUri) {
+    private Uri sendMmsMessage(String text, String fromAddress, String[] addresses, Bitmap[] image,
+                                String[] imageNames, List<Message.Part> parts, String subject, boolean save, Uri messageUri, long threadId) {
         // merge the string[] of addresses into a single string so they can be inserted into the database easier
         String address = "";
 
@@ -504,7 +518,7 @@ public class Transaction {
 
             if (settings.getUseSystemSending()) {
                 Log.v(TAG, "using system method for sending");
-                sendMmsThroughSystem(context, subject, data, fromAddress, addresses, explicitSentMmsReceiver, save, messageUri);
+                return sendMmsThroughSystem(context, subject, data, fromAddress, addresses, explicitSentMmsReceiver, save, messageUri, threadId);
             } else {
                 try {
                     MessageInfo info = getBytes(context, saveMessage, fromAddress, address.split(" "),
@@ -519,6 +533,7 @@ public class Transaction {
                 }
             }
         }
+        return null;
     }
 
     public static MessageInfo getBytes(Context context, boolean saveMessage, String fromAddress,
@@ -646,19 +661,45 @@ public class Transaction {
     public static final long DEFAULT_EXPIRY_TIME = 7 * 24 * 60 * 60;
     public static final int DEFAULT_PRIORITY = PduHeaders.PRIORITY_NORMAL;
 
-    private static void sendMmsThroughSystem(Context context, String subject, List<MMSPart> parts, String fromAddress,
-                                             String[] addresses, Intent explicitSentMmsReceiver, boolean save, Uri existingMessageUri) {
+    private static Uri sendMmsThroughSystem(Context context, String subject, List<MMSPart> parts, String fromAddress,
+                                             String[] addresses, Intent explicitSentMmsReceiver, boolean save, Uri existingMessageUri, long threadId) {
+        Uri messageUri = null;
         try {
             final String fileName = "send." + String.valueOf(Math.abs(new Random().nextLong())) + ".dat";
             File mSendFile = new File(context.getCacheDir(), fileName);
 
             SendReq sendReq = buildPdu(context, fromAddress, addresses, subject, parts);
-            Uri messageUri;
             if (save) {
                 // this will be the default behavior if we do not explicitly set the save flag to false
                 PduPersister persister = PduPersister.getPduPersister(context);
                 messageUri = persister.persist(sendReq, Uri.parse("content://mms/outbox"),
                         true, settings.getGroup(), null, settings.getSubscriptionId());
+
+                // Force the thread_id to match the conversation we want
+                // PduPersister.persist() auto-assigns thread_id based on recipients,
+                // but we need to override it to match our merged conversation thread
+                if (threadId != NO_THREAD_ID && threadId > 0) {
+                    // Log what thread was assigned by persist()
+                    long assignedThreadId = 0;
+                    try {
+                        android.database.Cursor cursor = context.getContentResolver().query(
+                            messageUri, new String[]{"thread_id"}, null, null, null);
+                        if (cursor != null && cursor.moveToFirst()) {
+                            assignedThreadId = cursor.getLong(0);
+                            cursor.close();
+                        }
+                    } catch (Exception e) {
+                        Log.e(TAG, "Error querying assigned thread_id", e);
+                    }
+
+                    if (assignedThreadId != threadId) {
+                        Log.v(TAG, "Updating thread_id from " + assignedThreadId + " to " + threadId);
+                        ContentValues values = new ContentValues();
+                        values.put("thread_id", threadId);
+                        int rowsUpdated = context.getContentResolver().update(messageUri, values, null, null);
+                        Log.v(TAG, "Thread update result: " + rowsUpdated + " rows updated");
+                    }
+                }
             } else {
                 messageUri = existingMessageUri;
                 Log.v(TAG, messageUri.toString());
@@ -681,12 +722,21 @@ public class Transaction {
 
             intent.putExtra(MmsSentReceiver.EXTRA_CONTENT_URI, messageUri.toString());
             intent.putExtra(MmsSentReceiver.EXTRA_FILE_PATH, mSendFile.getPath());
+            // Pass the desired thread_id to the receiver for group messages
+            if (threadId != NO_THREAD_ID && threadId > 0) {
+                intent.putExtra("desired_thread_id", threadId);
+            }
+            int mmsFlags = PendingIntent.FLAG_CANCEL_CURRENT;
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.S) {
+                // Android 12 (API level 31) introduced a security requirement that all PendingIntents must explicitly declare whether they are mutable or immutable.
+                mmsFlags |= PendingIntent.FLAG_IMMUTABLE;
+            }
             final PendingIntent pendingIntent = PendingIntent.getBroadcast(
-                    context, 0, intent, PendingIntent.FLAG_CANCEL_CURRENT);
+                    context, 0, intent, mmsFlags);
 
             Uri writerUri = (new Uri.Builder())
                     .authority(context.getPackageName() + ".MmsFileProvider")
-                    .path(fileName)
+                    .path("mms_cache/" + fileName)
                     .scheme(ContentResolver.SCHEME_CONTENT)
                     .build();
             FileOutputStream writer = null;
@@ -715,8 +765,11 @@ public class Transaction {
             configOverrides.putInt(SmsManager.MMS_CONFIG_MAX_MESSAGE_SIZE, MmsConfig.getMaxMessageSize());
 
             if (contentUri != null) {
+                Log.v(TAG, "Sending MMS via SmsManager for URI: " + messageUri.toString());
+                Log.v(TAG, "Thread ID: " + threadId);
                 SmsManagerFactory.createSmsManager(settings).sendMultimediaMessage(context,
                         contentUri, null, configOverrides, pendingIntent);
+                Log.v(TAG, "MMS send initiated, waiting for MmsSentReceiver callback");
             } else {
                 Log.e(TAG, "Error writing sending Mms");
                 try {
@@ -728,6 +781,7 @@ public class Transaction {
         } catch (Exception e) {
             Log.e(TAG, "error using system sending method", e);
         }
+        return messageUri;
     }
 
     private static SendReq buildPdu(Context context, String fromAddress, String[] recipients, String subject,
